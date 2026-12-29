@@ -6,7 +6,10 @@
   1. 一次运行把签到与派猫都做掉；
   2. 先领已到家的旅行积分，再判断能否派新一趟；今日名额已用则不派；
   3. 签到与猫猫状态分开汇报；
-  4. 猫猫失败不污染签到结论 —— 签到成功即整体成功。
+  4. 猫猫失败不污染签到结论 —— 签到成功即整体成功；
+  5. 当日签到成功后写状态文件（WB_STATE_FILE，Actions 里用缓存持久化），
+     同一天后面的轮次不再请求签到接口，只继续跑猫猫模块；
+     当猫猫也无可处理事项时不再重复推送，避免同一天反复打扰。
 
 凭证来自 GitHub Secret（由本机 refresh_token.py 注入），只读环境变量，不落盘、不打日志。
 """
@@ -18,10 +21,12 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timedelta, timezone
 
 DEFAULT_ENDPOINT = "https://copilot.tencent.com"
 REQUEST_TIMEOUT = 20
 MAX_RETRY = 3
+BEIJING = timezone(timedelta(hours=8))
 
 CODE_NO_NETWORK = -1
 
@@ -357,12 +362,42 @@ def push_feishu(webhook, title, checkin_line, buddy_line, overall_ok):
             return False, "重试 %d 次后仍异常：%s: %s" % (MAX_RETRY, type(e).__name__, e)
 
 
+# ---------------------------------------------------------------- 状态（跨轮次去重）
+
+def load_state(path):
+    """读取状态文件；缺失或损坏都当作空状态，不影响主流程。"""
+    if not path:
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(path, payload):
+    if not path:
+        return
+    try:
+        folder = os.path.dirname(os.path.abspath(path))
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+            f.write("\n")
+        log("  [状态] 已记录当日签到成功：%s" % path)
+    except OSError as e:
+        log("  [状态] 写入失败（不影响本次结论）：%s" % e)
+
+
 # ---------------------------------------------------------------- 主流程
 
 def main():
     token = os.environ.get("WB_ACCESS_TOKEN")
     webhook = os.environ.get("FEISHU_WEBHOOK")
     endpoint = os.environ.get("WB_ENDPOINT") or DEFAULT_ENDPOINT
+    state_file = os.environ.get("WB_STATE_FILE") or ""
 
     if not token:
         log("缺少环境变量 WB_ACCESS_TOKEN（请在本机运行 refresh_token.py 注入 GitHub Secret）")
@@ -377,9 +412,25 @@ def main():
         "User-Agent": "WorkBuddy",
     }
 
+    now = datetime.now(BEIJING)
+    now_text = now.strftime("%Y-%m-%d %H:%M:%S")
+    today = now.strftime("%Y-%m-%d")
+    state = load_state(state_file)
+    checkin_done_today = state.get("last_success_date") == today
+
     log("=== 1/2 签到 ===")
-    checkin_ok, checkin = run_checkin(headers, endpoint)
-    log("  结论：%s" % checkin["report"])
+    if checkin_done_today:
+        # 当日已签到成功：不再请求签到接口（连状态查询也不再调），只跑猫猫模块
+        checkin_ok = True
+        checkin = {
+            "result": "SKIPPED",
+            "report": "今日已签到成功（%s 记录为 %s），本轮不再签到" % (
+                state.get("time") or today, state.get("result") or "已完成"),
+        }
+        log("  结论：%s" % checkin["report"])
+    else:
+        checkin_ok, checkin = run_checkin(headers, endpoint)
+        log("  结论：%s" % checkin["report"])
 
     # 猫猫独立 try：任何异常都不影响签到结论
     log("=== 2/2 猫猫旅行 ===")
@@ -394,10 +445,28 @@ def main():
     checkin_line = ("✅ " if checkin_ok else "❌ ") + checkin["report"]
     buddy_line = ("🐱 " + buddy.get("report", "")) if buddy.get("report") else "🐱 无结论"
 
+    # 今日签到已在此前轮次完成、且猫猫没有可处理的事项（无活跃猫猫/无活动/状态未知）时，
+    # 本轮不做任何写操作，也不再推送，避免同一天多次收到无信息量的卡片。
+    buddy_noop = (buddy.get("result") in ("AUTH", "INACTIVE", "UNKNOWN_STATE")
+                  or "no active buddy" in str(buddy.get("report", "")).lower())
+    skip_push = checkin_done_today and buddy_noop
+
     # 推送状态与业务结论分开呈现：失败原因可诊断，但不污染签到结论
     push_ok, push_reason = None, "未配置（缺少 FEISHU_WEBHOOK，本次不推送）"
-    if webhook:
+    if skip_push:
+        push_ok, push_reason = None, "今日签到已完成且猫猫无可处理事项，本次不推送"
+        log("  [推送] 跳过：%s" % push_reason)
+    elif webhook:
         push_ok, push_reason = push_feishu(webhook, "每日自动化", checkin_line, buddy_line, overall_ok)
+
+    # 当日签到达成且结果已送达（推送成功或本就不推送）才记状态；
+    # 推送失败不记，留给当天后面的轮次重试，避免当天消息彻底丢失。
+    if (not checkin_done_today and checkin_ok
+            and checkin.get("result") in ("CLAIMED", "ALREADY")
+            and push_ok is not False):
+        save_state(state_file, {
+            "last_success_date": today, "result": checkin.get("result"), "time": now_text,
+        })
 
     result = {
         "checkin": {"ok": checkin_ok, **checkin},

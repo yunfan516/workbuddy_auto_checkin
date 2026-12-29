@@ -32,6 +32,17 @@ jobs:
       - name: 检出仓库
         uses: actions/checkout@v4
 
+      # 把「当日已签到成功」的状态带到下一次运行：runner 是一次性的，
+      # 用 Actions 缓存保存状态文件。key 带 run_id 保证每次都能写入新缓存，
+      # restore-keys 按前缀取最近一条；键命中不了时等同于没有历史，最多多跑一次正常流程。
+      - name: 恢复签到状态
+        uses: actions/cache@v4
+        with:
+          path: .state/wb_state.json
+          key: wb-state-${{ github.run_id }}
+          restore-keys: |
+            wb-state-
+
       - name: 定位 Python 解释器
         id: py
         # 解释器路径不写死版本号，动态取 runner 上可用的解释器
@@ -52,6 +63,7 @@ jobs:
           FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
           WB_ENDPOINT: https://copilot.tencent.com
           WB_RESULT_FILE: ${{ runner.temp }}/wb_result.json
+          WB_STATE_FILE: ${{ github.workspace }}/.state/wb_state.json
         run: |
           set -uo pipefail
           PY="${{ steps.py.outputs.python_path }}"
