@@ -9,7 +9,7 @@
   4. 猫猫失败不污染签到结论 —— 签到成功即整体成功；
   5. 当日签到成功后写状态文件（WB_STATE_FILE，Actions 里用缓存持久化），
      同一天后面的轮次不再请求签到接口，只继续跑猫猫模块；
-     当猫猫也无可处理事项时不再重复推送，避免同一天反复打扰。
+  6. 只有签到未达成（失败）时才推送飞书，成功静默不打扰。
 
 凭证来自 GitHub Secret（由本机 refresh_token.py 注入），只读环境变量，不落盘、不打日志。
 """
@@ -445,19 +445,14 @@ def main():
     checkin_line = ("✅ " if checkin_ok else "❌ ") + checkin["report"]
     buddy_line = ("🐱 " + buddy.get("report", "")) if buddy.get("report") else "🐱 无结论"
 
-    # 今日签到已在此前轮次完成、且猫猫没有可处理的事项（无活跃猫猫/无活动/状态未知）时，
-    # 本轮不做任何写操作，也不再推送，避免同一天多次收到无信息量的卡片。
-    buddy_noop = (buddy.get("result") in ("AUTH", "INACTIVE", "UNKNOWN_STATE")
-                  or "no active buddy" in str(buddy.get("report", "")).lower())
-    skip_push = checkin_done_today and buddy_noop
-
-    # 推送状态与业务结论分开呈现：失败原因可诊断，但不污染签到结论
-    push_ok, push_reason = None, "未配置（缺少 FEISHU_WEBHOOK，本次不推送）"
-    if skip_push:
-        push_ok, push_reason = None, "今日签到已完成且猫猫无可处理事项，本次不推送"
-        log("  [推送] 跳过：%s" % push_reason)
+    # 只在签到未达成时推送飞书；成功静默不打扰
+    if overall_ok:
+        push_ok, push_reason = None, "签到成功，按配置不推送（仅失败时通知）"
+        log("  [推送] 成功不推送")
     elif webhook:
         push_ok, push_reason = push_feishu(webhook, "每日自动化", checkin_line, buddy_line, overall_ok)
+    else:
+        push_ok, push_reason = None, "未配置（缺少 FEISHU_WEBHOOK，本次不推送）"
 
     # 当日签到达成且结果已送达（推送成功或本就不推送）才记状态；
     # 推送失败不记，留给当天后面的轮次重试，避免当天消息彻底丢失。
