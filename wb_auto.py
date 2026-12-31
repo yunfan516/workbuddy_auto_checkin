@@ -9,7 +9,9 @@
   4. 猫猫失败不污染签到结论 —— 签到成功即整体成功；
   5. 当日签到成功后写状态文件（WB_STATE_FILE，Actions 里用缓存持久化），
      同一天后面的轮次不再请求签到接口，只继续跑猫猫模块；
-  6. 只有签到未达成（失败）时才推送飞书，成功静默不打扰。
+  6. 只有签到未达成（失败）时才推送飞书，成功静默不打扰；
+  7. 夜间保护：只在北京时间 12:00-23:59（WB_TIME_WINDOW，可改/可写 off 关闭）运行，
+     迟到的调度落在时段外静默跳过。
 
 凭证来自 GitHub Secret（由本机 refresh_token.py 注入），只读环境变量，不落盘、不打日志。
 """
@@ -27,6 +29,24 @@ DEFAULT_ENDPOINT = "https://copilot.tencent.com"
 REQUEST_TIMEOUT = 20
 MAX_RETRY = 3
 BEIJING = timezone(timedelta(hours=8))
+DEFAULT_TIME_WINDOW = "12:00-23:59"
+
+
+def in_time_window(now, window):
+    """判断 now（北京时间）是否落在 "HH:MM-HH:MM" 时段内；window 为空/off/非法值视为不限制。"""
+    window = (window or "").strip()
+    if not window or window.lower() == "off":
+        return True
+    try:
+        start_s, end_s = window.split("-", 1)
+        sh, sm = [int(x) for x in start_s.strip().split(":")]
+        eh, em = [int(x) for x in end_s.strip().split(":")]
+    except (ValueError, AttributeError):
+        return True
+    cur, start, end = now.hour * 60 + now.minute, sh * 60 + sm, eh * 60 + em
+    if start <= end:
+        return start <= cur <= end
+    return cur >= start or cur <= end
 
 CODE_NO_NETWORK = -1
 
@@ -417,6 +437,33 @@ def main():
     today = now.strftime("%Y-%m-%d")
     state = load_state(state_file)
     checkin_done_today = state.get("last_success_date") == today
+
+    # 夜间保护：只在允许时段（默认北京时间 12:00-23:59）运行，其余时间静默跳过。
+    # GitHub 自带的 schedule 经常延迟数小时，曾把 20:10 的备份拖到次日 03:26 执行；
+    # 落在时段外不签到、不派猫猫、不推送、不写状态。
+    window = os.environ.get("WB_TIME_WINDOW", DEFAULT_TIME_WINDOW).strip()
+    if not in_time_window(now, window):
+        report = "不在运行时段（%s），当前北京时间 %s，本轮跳过" % (window, now.strftime("%H:%M"))
+        log("结论：%s [SKIPPED]" % report)
+        result = {
+            "checkin": {"ok": True, "result": "SKIPPED", "report": report},
+            "buddy": {},
+            "push": {"ok": None, "reason": "不在运行时段，跳过且不推送"},
+            "overall_ok": True,
+        }
+        print("RESULT_JSON " + json.dumps(result, ensure_ascii=False))
+        result_file = os.environ.get("WB_RESULT_FILE")
+        if result_file:
+            try:
+                with open(result_file, "w", encoding="utf-8") as f:
+                    f.write("| 项目 | 结论 |\n| --- | --- |\n")
+                    f.write("| 签到 | %s |\n" % report)
+                    f.write("| 猫猫旅行 | 未运行 |\n")
+                    f.write("| 飞书推送 | 未推送 |\n")
+                    f.write("| 整体 | 跳过（不在运行时段） |\n")
+            except OSError as e:
+                log("结果文件写入失败：%s" % e)
+        return 0
 
     log("=== 1/2 签到 ===")
     if checkin_done_today:

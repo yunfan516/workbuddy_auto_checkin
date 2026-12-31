@@ -2,7 +2,7 @@
 
 WorkBuddy「Buddy 加油站」的每日自动化：**签到领积分**、**派猫猫旅行并领回礼物**，结果推送到飞书。
 
-跑在 GitHub Actions 上，按 cron 每天定时执行，不需要任何常开设备。
+跑在 GitHub Actions 上，由 Cloudflare Worker 闹钟准点派发（14:10 / 20:10 北京时间；GitHub 自带 cron 只保留 14:10 一条作兜底），不需要任何常开设备。
 
 > **两种运行方式，签到逻辑完全一致，二选一：**
 >
@@ -164,6 +164,7 @@ python refresh_token.py
 | `WB_ENDPOINT` | 否 | `https://copilot.tencent.com` | 接口地址 |
 | `WB_RESULT_FILE` | 否 | — | 写入 Markdown 汇总表，供 Actions 的 step summary 使用 |
 | `WB_STATE_FILE` | 否 | — | 状态文件路径，记录当日是否已签到成功，用于同一天多轮次去重 |
+| `WB_TIME_WINDOW` | 否 | `12:00-23:59` | 允许运行的北京时间段，时段外静默跳过（不签到、不派猫猫、不推送）；留空或 `off` 关闭 |
 
 ### 本机侧（`refresh_token.py`）
 
@@ -193,6 +194,7 @@ python refresh_token.py
 | 今天未签到 | 调用领取接口 | `CLAIMED` |
 | 今天已签到 | 不重复领取，读状态汇报 | `ALREADY` |
 | 当日已签到成功（状态文件记录，同一天后续轮次） | 不再请求签到接口，只跑猫猫；不推送 | `SKIPPED` |
+| 不在运行时段（北京时间 12:00-23:59 之外） | 整轮跳过：不签到、不派猫猫、不请求任何接口、不推送 | `SKIPPED` |
 | 活动未开启 | 直接汇报，不做写操作 | `INACTIVE` |
 | 猫猫已到家 | 先领这趟的旅行积分，再判断派出 | `DEPARTED` / `LIMIT_REACHED` |
 | 猫猫在途中 | 汇报位置与预计到家时间，不派出 | `IN_TRIP` |
